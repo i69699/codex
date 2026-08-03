@@ -143,6 +143,10 @@ impl WsStream {
     async fn next(&mut self) -> Option<Result<Message, WsError>> {
         self.rx_message.recv().await
     }
+
+    fn is_closed(&self) -> bool {
+        self.tx_command.is_closed() || self.pump_task.is_finished()
+    }
 }
 
 impl Drop for WsStream {
@@ -222,7 +226,11 @@ impl ResponsesWebsocketConnection {
     }
 
     pub async fn is_closed(&self) -> bool {
-        self.stream.lock().await.is_none()
+        self.stream
+            .lock()
+            .await
+            .as_ref()
+            .is_none_or(WsStream::is_closed)
     }
 
     #[instrument(
@@ -911,6 +919,31 @@ mod tests {
     use serde_json::value::to_raw_value;
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn websocket_connection_reports_closed_when_pump_stops() {
+        let (tx_command, rx_command) = mpsc::channel(1);
+        let (_tx_message, rx_message) = mpsc::unbounded_channel();
+        let pump_task = tokio::spawn(async move {
+            drop(rx_command);
+        });
+        let stream = WsStream {
+            tx_command,
+            rx_message,
+            pump_task,
+        };
+        stream.tx_command.closed().await;
+        let connection = ResponsesWebsocketConnection::new(
+            stream,
+            Duration::from_secs(1),
+            /*server_reasoning_included*/ false,
+            /*models_etag*/ None,
+            /*server_model*/ None,
+            /*telemetry*/ None,
+        );
+
+        assert!(connection.is_closed().await);
+    }
 
     #[test]
     fn direct_serialization_preserves_websocket_request_payload() {
