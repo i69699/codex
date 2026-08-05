@@ -35,6 +35,7 @@ use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tracing::Instrument;
 use tracing::Span;
 use tracing::debug;
@@ -806,10 +807,8 @@ async fn run_websocket_response_stream(
             Message::Binary(_) => {
                 return Err(ApiError::Stream("unexpected binary websocket event".into()));
             }
-            Message::Close(_) => {
-                return Err(ApiError::Stream(
-                    "websocket closed by server before response.completed".into(),
-                ));
+            Message::Close(frame) => {
+                return Err(websocket_close_error(frame));
             }
             Message::Frame(_) => {}
             Message::Ping(_) | Message::Pong(_) => {}
@@ -817,6 +816,28 @@ async fn run_websocket_response_stream(
     }
 
     Ok(())
+}
+
+fn websocket_close_error(frame: Option<CloseFrame>) -> ApiError {
+    const PREFIX: &str = "websocket closed by server before response.completed";
+
+    let Some(frame) = frame else {
+        return ApiError::Stream(PREFIX.into());
+    };
+
+    let code = frame.code.to_string();
+    let reason = frame.reason.trim();
+    let message = if reason.is_empty() {
+        format!("{PREFIX} (close code: {code})")
+    } else {
+        format!("{PREFIX} (close code: {code}, reason: {reason})")
+    };
+
+    if frame.code == CloseCode::Size {
+        ApiError::InvalidRequest { message }
+    } else {
+        ApiError::Stream(message)
+    }
 }
 
 fn emit_responses_websocket_timing_event(
@@ -911,6 +932,37 @@ mod tests {
     use serde_json::value::to_raw_value;
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    #[test]
+    fn websocket_close_error_preserves_code_and_reason() {
+        let error = websocket_close_error(Some(CloseFrame {
+            code: CloseCode::Policy,
+            reason: "request rejected".into(),
+        }));
+
+        let ApiError::Stream(message) = error else {
+            panic!("expected a retryable stream error");
+        };
+        assert_eq!(
+            message,
+            "websocket closed by server before response.completed (close code: 1008, reason: request rejected)"
+        );
+    }
+
+    #[test]
+    fn websocket_message_too_big_close_is_not_retryable() {
+        let error = websocket_close_error(Some(CloseFrame {
+            code: CloseCode::Size,
+            reason: "Message Too Big".into(),
+        }));
+
+        let codex_error = crate::api_bridge::map_api_error(error);
+        assert!(!codex_error.is_retryable());
+        assert_eq!(
+            codex_error.to_string(),
+            "websocket closed by server before response.completed (close code: 1009, reason: Message Too Big)"
+        );
+    }
 
     #[test]
     fn direct_serialization_preserves_websocket_request_payload() {
