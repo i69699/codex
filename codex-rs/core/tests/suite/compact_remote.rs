@@ -722,6 +722,120 @@ async fn remote_compact_replaces_history_for_followups() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_compact_externalizes_inline_images_for_followups() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    const PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNgYAAAAAMAASsJTYQAAAAASUVORK5CYII=";
+    let image_url = format!("data:image/png;base64,{PNG_BASE64}");
+    let harness = TestCodexHarness::with_builder(
+        test_codex().with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing()),
+    )
+    .await?;
+    let codex = harness.test().codex.clone();
+    let thread_id = harness.test().session_configured.thread_id.to_string();
+
+    let responses_mock = responses::mount_sse_sequence(
+        harness.server(),
+        vec![
+            responses::sse(vec![
+                responses::ev_assistant_message("m1", "FIRST_REPLY"),
+                responses::ev_completed("resp-1"),
+            ]),
+            responses::sse(vec![
+                responses::ev_assistant_message("m2", "FOLLOW_UP_REPLY"),
+                responses::ev_completed("resp-2"),
+            ]),
+        ],
+    )
+    .await;
+    let compact_mock = responses::mount_compact_json_once(
+        harness.server(),
+        json!({
+            "output": [
+                ResponseItem::Compaction {
+                    id: None,
+                    encrypted_content: "ENCRYPTED_COMPACTION_SUMMARY".to_string(),
+                    internal_chat_message_metadata_passthrough: None,
+                },
+                ResponseItem::Message {
+                    id: None,
+                    role: "user".to_string(),
+                    content: vec![
+                        ContentItem::InputText {
+                            text: "remember the historical image".to_string(),
+                        },
+                        ContentItem::InputImage {
+                            image_url: image_url.clone(),
+                            detail: None,
+                        },
+                    ],
+                    phase: None,
+                    internal_chat_message_metadata_passthrough: None,
+                },
+            ]
+        }),
+    )
+    .await;
+
+    codex
+        .submit(Op::UserInput {
+            items: vec![UserInput::Text {
+                text: "before compact".into(),
+                text_elements: Vec::new(),
+            }],
+            final_output_json_schema: None,
+            responsesapi_client_metadata: None,
+            additional_context: Default::default(),
+            thread_settings: Default::default(),
+        })
+        .await?;
+    wait_for_turn_complete(&codex).await;
+    codex.submit(Op::Compact).await?;
+    wait_for_turn_complete(&codex).await;
+    codex
+        .submit(Op::UserInput {
+            items: vec![UserInput::Text {
+                text: "after compact".into(),
+                text_elements: Vec::new(),
+            }],
+            final_output_json_schema: None,
+            responsesapi_client_metadata: None,
+            additional_context: Default::default(),
+            thread_settings: Default::default(),
+        })
+        .await?;
+    wait_for_turn_complete(&codex).await;
+
+    assert_eq!(compact_mock.requests().len(), 1);
+    let response_requests = responses_mock.requests();
+    let follow_up_body = response_requests
+        .last()
+        .expect("follow-up request")
+        .body_json()
+        .to_string();
+    assert!(follow_up_body.contains("codex-image://"));
+    assert!(follow_up_body.contains("view_image"));
+    assert!(!follow_up_body.contains("data:image"));
+    assert!(!follow_up_body.contains(PNG_BASE64));
+
+    let image_directory = harness
+        .test()
+        .codex_home_path()
+        .join("compacted-images")
+        .join(thread_id);
+    let image_paths = fs::read_dir(image_directory)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(image_paths.len(), 1);
+    assert_eq!(
+        fs::read(&image_paths[0])?,
+        BASE64_STANDARD.decode(PNG_BASE64)?
+    );
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_compact_uses_agent_identity_assertion() -> Result<()> {
     skip_if_no_network!(Ok(()));
 

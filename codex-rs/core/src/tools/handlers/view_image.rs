@@ -8,8 +8,10 @@ use codex_protocol::models::ImageDetail;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::openai_models::InputModality;
 use codex_utils_image::data_url_from_bytes;
+use codex_utils_path_uri::PathUri;
 use serde::Deserialize;
 
+use crate::compacted_image_store::load_compacted_image;
 use crate::function_tool::FunctionCallError;
 use crate::original_image_detail::can_request_original_image_detail;
 use crate::tools::context::ToolInvocation;
@@ -133,46 +135,64 @@ impl ViewImageHandler {
             }
         };
 
-        let Some(turn_environment) =
-            resolve_tool_environment(&step_context.environments, environment_id.as_deref())?
-        else {
-            return Err(FunctionCallError::RespondToModel(
-                "view_image is unavailable in this session".to_string(),
-            ));
+        let codex_home = session.get_config().await.codex_home.clone();
+        let compacted_image = load_compacted_image(&codex_home, &path)
+            .await
+            .map_err(|error| {
+                FunctionCallError::RespondToModel(format!(
+                    "unable to load compacted image `{path}`: {error}"
+                ))
+            })?;
+        let (path_uri, file_bytes) = if let Some(compacted_image) = compacted_image {
+            (
+                PathUri::from_abs_path(&compacted_image.path),
+                compacted_image.bytes,
+            )
+        } else {
+            let Some(turn_environment) =
+                resolve_tool_environment(&step_context.environments, environment_id.as_deref())?
+            else {
+                return Err(FunctionCallError::RespondToModel(
+                    "view_image is unavailable in this session".to_string(),
+                ));
+            };
+            let path_uri = turn_environment.cwd().join(&path).map_err(|err| {
+                FunctionCallError::RespondToModel(format!(
+                    "unable to resolve image path `{path}` against environment cwd `{}`: {err}",
+                    turn_environment.cwd(),
+                ))
+            })?;
+            let model_visible_path = path_uri.inferred_native_path_string();
+            let sandbox = turn.file_system_sandbox_context(
+                /*additional_permissions*/ None,
+                turn_environment,
+            );
+            let fs = turn_environment.environment.get_filesystem();
+
+            let metadata = fs
+                .get_metadata(&path_uri, Some(&sandbox))
+                .await
+                .map_err(|error| {
+                    FunctionCallError::RespondToModel(format!(
+                        "unable to locate image at `{model_visible_path}`: {error}"
+                    ))
+                })?;
+
+            if !metadata.is_file {
+                return Err(FunctionCallError::RespondToModel(format!(
+                    "image path `{model_visible_path}` is not a file"
+                )));
+            }
+            let file_bytes = fs
+                .read_file(&path_uri, Some(&sandbox))
+                .await
+                .map_err(|error| {
+                    FunctionCallError::RespondToModel(format!(
+                        "unable to read image at `{model_visible_path}`: {error}"
+                    ))
+                })?;
+            (path_uri, file_bytes)
         };
-        let path_uri = turn_environment.cwd().join(&path).map_err(|err| {
-            FunctionCallError::RespondToModel(format!(
-                "unable to resolve image path `{path}` against environment cwd `{}`: {err}",
-                turn_environment.cwd(),
-            ))
-        })?;
-        let model_visible_path = path_uri.inferred_native_path_string();
-        let sandbox = turn
-            .file_system_sandbox_context(/*additional_permissions*/ None, turn_environment);
-        let fs = turn_environment.environment.get_filesystem();
-
-        let metadata = fs
-            .get_metadata(&path_uri, Some(&sandbox))
-            .await
-            .map_err(|error| {
-                FunctionCallError::RespondToModel(format!(
-                    "unable to locate image at `{model_visible_path}`: {error}"
-                ))
-            })?;
-
-        if !metadata.is_file {
-            return Err(FunctionCallError::RespondToModel(format!(
-                "image path `{model_visible_path}` is not a file"
-            )));
-        }
-        let file_bytes = fs
-            .read_file(&path_uri, Some(&sandbox))
-            .await
-            .map_err(|error| {
-                FunctionCallError::RespondToModel(format!(
-                    "unable to read image at `{model_visible_path}`: {error}"
-                ))
-            })?;
 
         let can_request_original_detail = can_request_original_image_detail(&turn.model_info);
         let use_original_detail =
@@ -244,6 +264,7 @@ impl ToolOutput for ViewImageOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compacted_image_store::store_inline_image;
     use crate::config::PermissionProfileSnapshot;
     use crate::environment_selection::TurnEnvironmentState;
     use crate::session::step_context::StepContext;
@@ -260,6 +281,8 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
     use tokio::sync::Mutex;
+
+    const PNG_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNgYAAAAAMAASsJTYQAAAAASUVORK5CYII=";
 
     fn replace_primary_environment_cwd(turn: &mut crate::TurnContext, cwd: AbsolutePathBuf) {
         let current = turn
@@ -382,6 +405,52 @@ mod tests {
             message,
             "view_image.detail only supports `high` or `original`; omit `detail` for default high resized behavior, got `low`"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn handle_loads_compacted_image_references() {
+        let (session, turn) = make_session_and_context().await;
+        let codex_home = session.get_config().await.codex_home.clone();
+        let image_reference =
+            store_inline_image(&codex_home, &session.thread_id().to_string(), PNG_DATA_URL)
+                .await
+                .expect("store compacted image")
+                .expect("compacted image reference");
+        let turn = Arc::new(turn);
+
+        let output = ViewImageHandler::default()
+            .handle(ToolInvocation {
+                session: Arc::new(session),
+                step_context: StepContext::for_test(Arc::clone(&turn)),
+                turn,
+                cancellation_token: tokio_util::sync::CancellationToken::new(),
+                tracker: Arc::new(Mutex::new(TurnDiffTracker::new())),
+                call_id: "call-view-compacted-image".to_string(),
+                tool_name: codex_tools::ToolName::plain("view_image"),
+                source: ToolCallSource::Direct,
+                payload: ToolPayload::Function {
+                    arguments: json!({ "path": image_reference }).to_string(),
+                },
+            })
+            .await
+            .expect("compacted image reference should load");
+
+        let response = output.to_response_item(
+            "call-view-compacted-image",
+            &ToolPayload::Function {
+                arguments: "{}".to_string(),
+            },
+        );
+        let ResponseInputItem::FunctionCallOutput { output, .. } = response else {
+            panic!("expected function call output");
+        };
+        let FunctionCallOutputBody::ContentItems(items) = output.body else {
+            panic!("expected image content output");
+        };
+        let [FunctionCallOutputContentItem::InputImage { image_url, .. }] = items.as_slice() else {
+            panic!("expected one image output");
+        };
+        assert!(image_url.starts_with("data:application/octet-stream;base64,"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

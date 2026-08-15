@@ -15,7 +15,9 @@ pub struct ViewImageToolOptions {
 pub fn create_view_image_tool(options: ViewImageToolOptions) -> ToolSpec {
     let mut properties = BTreeMap::from([(
         "path".to_string(),
-        JsonSchema::string(Some("Local filesystem path to an image file.".to_string())),
+        JsonSchema::string(Some(
+            "Local filesystem path or codex-image reference to an image.".to_string(),
+        )),
     )]);
     if options.can_request_original_image_detail {
         properties.insert(
@@ -40,7 +42,7 @@ pub fn create_view_image_tool(options: ViewImageToolOptions) -> ToolSpec {
 
     ToolSpec::Function(ResponsesApiTool {
         name: VIEW_IMAGE_TOOL_NAME.to_string(),
-        description: "View a local image file from the filesystem when visual inspection is needed. Use this for images already available on disk."
+        description: "View a local image file or a compacted codex-image reference when visual inspection is needed."
             .to_string(),
         strict: false,
         defer_loading: None,

@@ -12,6 +12,7 @@ use crate::compact_model_fallback::record_model_fallback;
 use crate::compact_model_fallback::should_retry_with_current_model;
 use crate::compact_remote_history::HistoryItemGroup;
 use crate::compact_remote_history::history_item_groups;
+use crate::compacted_image_store::store_inline_image;
 use crate::context::world_state::WorldState;
 use crate::context_manager::ContextManager;
 use crate::context_manager::estimate_item_token_count;
@@ -32,6 +33,7 @@ use codex_protocol::error::Result as CodexResult;
 use codex_protocol::items::ContextCompactionItem;
 use codex_protocol::items::TurnItem;
 use codex_protocol::models::BaseInstructions;
+use codex_protocol::models::ContentItem;
 use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::ResponseItem;
@@ -312,13 +314,99 @@ pub(crate) async fn process_compacted_history(
     let (initial_context, world_state_baseline) =
         build_compaction_initial_context(sess, initial_context_injection).await;
 
-    let compacted_history = history_item_groups(compacted_history)
+    let mut compacted_history = history_item_groups(compacted_history)
         .filter(|group| should_keep_compacted_history_item(&group.source))
         .flat_map(HistoryItemGroup::into_items)
-        .collect();
+        .collect::<Vec<_>>();
+    let codex_home = sess.get_config().await.codex_home.clone();
+    let image_stats = externalize_inline_images_from_compacted_history(
+        &mut compacted_history,
+        &codex_home,
+        &sess.thread_id().to_string(),
+    )
+    .await;
+    if image_stats.total() > 0 {
+        tracing::info!(
+            externalized_inline_image_count = image_stats.externalized,
+            unavailable_inline_image_count = image_stats.unavailable,
+            "externalized inline images from compacted replacement history"
+        );
+    }
     (
         insert_initial_context_before_last_real_user_or_summary(compacted_history, initial_context),
         world_state_baseline,
+    )
+}
+
+/// Prevent old inline image payloads from being copied into every replacement history.
+///
+/// Remote image URLs remain usable and compact. Inline images are stored by content hash and
+/// replaced with bounded references that `view_image` can resolve if exact visual details are
+/// needed later. Keeping their Base64 bytes here can make both the persisted rollout and the next
+/// request exceed transport message limits.
+async fn externalize_inline_images_from_compacted_history(
+    history: &mut [ResponseItem],
+    codex_home: &codex_utils_absolute_path::AbsolutePathBuf,
+    thread_id: &str,
+) -> CompactedImageStats {
+    let mut stats = CompactedImageStats::default();
+
+    for item in history {
+        let ResponseItem::Message { content, .. } = item else {
+            continue;
+        };
+
+        let original_content = std::mem::take(content);
+        let mut rewritten_content = Vec::with_capacity(original_content.len());
+        for content_item in original_content {
+            let ContentItem::InputImage { image_url, detail } = content_item else {
+                rewritten_content.push(content_item);
+                continue;
+            };
+
+            match store_inline_image(codex_home, thread_id, &image_url).await {
+                Ok(Some(image_reference)) => {
+                    rewritten_content.push(ContentItem::InputText {
+                        text: compacted_image_reference_placeholder(&image_reference),
+                    });
+                    stats.externalized += 1;
+                }
+                Ok(None) => {
+                    rewritten_content.push(ContentItem::InputImage { image_url, detail });
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "failed to store inline image from compacted replacement history"
+                    );
+                    rewritten_content.push(ContentItem::InputText {
+                        text: "[Historical inline image unavailable after compaction.]".to_string(),
+                    });
+                    stats.unavailable += 1;
+                }
+            }
+        }
+        *content = rewritten_content;
+    }
+
+    stats
+}
+
+#[derive(Default)]
+struct CompactedImageStats {
+    externalized: usize,
+    unavailable: usize,
+}
+
+impl CompactedImageStats {
+    fn total(&self) -> usize {
+        self.externalized + self.unavailable
+    }
+}
+
+fn compacted_image_reference_placeholder(image_reference: &str) -> String {
+    format!(
+        "[Historical image externalized after compaction. Use `view_image` with path `{image_reference}` if exact visual details are needed.]"
     )
 }
 
