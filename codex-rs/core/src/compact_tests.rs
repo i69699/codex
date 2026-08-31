@@ -8,6 +8,8 @@ use codex_protocol::models::InternalChatMessageMetadataPassthrough;
 use pretty_assertions::assert_eq;
 use std::sync::Arc;
 
+const TEST_PNG_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNgYAAAAAMAASsJTYQAAAAASUVORK5CYII=";
+
 async fn process_compacted_history_with_test_session(
     compacted_history: Vec<ResponseItem>,
     previous_turn_settings: Option<&PreviousTurnSettings>,
@@ -413,6 +415,92 @@ async fn process_compacted_history_reinjects_full_initial_context() {
         internal_chat_message_metadata_passthrough: None,
     });
     assert_eq!(refreshed, expected);
+}
+
+#[tokio::test]
+async fn process_compacted_history_omits_inline_images_but_keeps_remote_images() {
+    let compacted_history = vec![ResponseItem::Message {
+        id: None,
+        role: "user".to_string(),
+        content: vec![
+            ContentItem::InputText {
+                text: "compare these images".to_string(),
+            },
+            ContentItem::InputImage {
+                image_url: TEST_PNG_DATA_URL.to_string(),
+                detail: Some(DEFAULT_IMAGE_DETAIL),
+            },
+            ContentItem::InputImage {
+                image_url: TEST_PNG_DATA_URL.replacen("data:", "DATA:", 1),
+                detail: None,
+            },
+            ContentItem::InputImage {
+                image_url: "https://example.com/current.png".to_string(),
+                detail: None,
+            },
+        ],
+        phase: None,
+        internal_chat_message_metadata_passthrough: None,
+    }];
+
+    let (refreshed, initial_context) = process_compacted_history_with_test_session(
+        compacted_history,
+        /*previous_turn_settings*/ None,
+    )
+    .await;
+
+    assert_eq!(&refreshed[..initial_context.len()], initial_context);
+    let Some(ResponseItem::Message { role, content, .. }) = refreshed.last() else {
+        panic!("expected retained user message");
+    };
+    assert_eq!(role, "user");
+    let [
+        ContentItem::InputText { text },
+        ContentItem::InputText { text: first_ref },
+        ContentItem::InputText { text: second_ref },
+        ContentItem::InputImage { image_url, .. },
+    ] = content.as_slice()
+    else {
+        panic!("expected text, two compacted image references, and a remote image");
+    };
+    assert_eq!(text, "compare these images");
+    assert!(first_ref.contains(crate::compacted_image_store::COMPACTED_IMAGE_URI_PREFIX));
+    assert_eq!(first_ref, second_ref);
+    assert_eq!(image_url, "https://example.com/current.png");
+
+    let serialized = serde_json::to_string(&refreshed).expect("history should serialize");
+    assert!(!serialized.contains("data:image"));
+    assert!(!serialized.contains("iVBORw0KGgo"));
+    assert!(serialized.contains("https://example.com/current.png"));
+}
+
+#[tokio::test]
+async fn process_compacted_history_keeps_image_only_messages_as_bounded_placeholders() {
+    let compacted_history = vec![ResponseItem::Message {
+        id: None,
+        role: "user".to_string(),
+        content: vec![ContentItem::InputImage {
+            image_url: TEST_PNG_DATA_URL.to_string(),
+            detail: None,
+        }],
+        phase: None,
+        internal_chat_message_metadata_passthrough: None,
+    }];
+
+    let (refreshed, initial_context) = process_compacted_history_with_test_session(
+        compacted_history,
+        /*previous_turn_settings*/ None,
+    )
+    .await;
+    assert_eq!(&refreshed[..initial_context.len()], initial_context);
+    let Some(ResponseItem::Message { content, .. }) = refreshed.last() else {
+        panic!("expected retained user message");
+    };
+    let [ContentItem::InputText { text }] = content.as_slice() else {
+        panic!("expected compacted image reference");
+    };
+    assert!(text.contains(crate::compacted_image_store::COMPACTED_IMAGE_URI_PREFIX));
+    assert!(text.contains("view_image"));
 }
 
 #[tokio::test]

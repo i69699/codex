@@ -12,6 +12,7 @@ use crate::compact_model_fallback::record_model_fallback;
 use crate::compact_model_fallback::should_retry_with_current_model;
 use crate::compact_remote_history::HistoryItemGroup;
 use crate::compact_remote_history::history_item_groups;
+use crate::compacted_image_history::externalize_inline_images_from_history;
 use crate::context::world_state::WorldState;
 use crate::context_manager::ContextManager;
 use crate::context_manager::estimate_item_token_count;
@@ -343,10 +344,17 @@ pub(crate) async fn process_annotated_compacted_history(
     let (initial_context, world_state_baseline) =
         build_compaction_initial_context(sess, initial_context_injection).await;
 
-    let compacted_history = history_item_groups(compacted_history)
+    let mut compacted_history = history_item_groups(compacted_history)
         .filter(|group| should_keep_compacted_history_item(&group.source.item))
         .flat_map(HistoryItemGroup::into_items)
-        .collect();
+        .collect::<Vec<_>>();
+    let codex_home = sess.get_config().await.codex_home.clone();
+    externalize_inline_images_from_history(
+        &mut compacted_history,
+        &codex_home,
+        &sess.thread_id().to_string(),
+    )
+    .await;
     (
         insert_initial_context_before_last_real_user_or_summary(compacted_history, initial_context),
         world_state_baseline,

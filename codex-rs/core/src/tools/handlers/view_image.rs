@@ -8,12 +8,17 @@ use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::ImageDetail;
 use codex_protocol::models::ResponseInputItem;
+use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::InputModality;
 use codex_utils_image::data_url_from_bytes;
+use codex_utils_path_uri::PathUri;
 use serde::Deserialize;
 
+use crate::compacted_image_store::load_compacted_image;
 use crate::function_tool::FunctionCallError;
 use crate::original_image_detail::can_request_original_image_detail;
+use crate::session::session::Session;
+use crate::tools::context::FunctionToolOutput;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolOutput;
 use crate::tools::context::ToolPayload;
@@ -53,6 +58,7 @@ const VIEW_IMAGE_UNSUPPORTED_MESSAGE: &str =
     "view_image is not allowed because you do not support image inputs";
 const VIEW_IMAGE_INVALID_MESSAGE: &str =
     "unable to process image: invalid or unsupported image data";
+const COMPACTED_IMAGE_LOADED_MARKER_PREFIX: &str = "[Loaded compacted image: ref=";
 
 #[derive(Deserialize)]
 struct ViewImageArgs {
@@ -140,45 +146,72 @@ impl ViewImageHandler {
             }
         };
 
-        let Some(turn_environment) =
-            resolve_tool_environment(&step_context.environments, environment_id.as_deref())?
-        else {
-            return Err(FunctionCallError::RespondToModel(
-                "view_image is unavailable in this session".to_string(),
-            ));
-        };
-        let path_uri = turn_environment.cwd().join(&path).map_err(|err| {
-            FunctionCallError::RespondToModel(format!(
-                "unable to resolve image path `{path}` against environment cwd `{}`: {err}",
-                turn_environment.cwd(),
-            ))
-        })?;
-        let model_visible_path = path_uri.inferred_native_path_string();
-        let sandbox = turn_environment.sandbox_context(/*additional_permissions*/ None);
-        let fs = turn_environment.environment.get_filesystem();
-
-        let metadata = fs
-            .get_metadata(&path_uri, GetMetadataOptions::default(), Some(&sandbox))
+        let codex_home = session.get_config().await.codex_home.clone();
+        let compacted_image = load_compacted_image(&codex_home, &path)
             .await
             .map_err(|error| {
                 FunctionCallError::RespondToModel(format!(
-                    "unable to locate image at `{model_visible_path}`: {error}"
+                    "unable to load compacted image `{path}`: {error}"
                 ))
             })?;
-
-        if !metadata.is_file {
-            return Err(FunctionCallError::RespondToModel(format!(
-                "image path `{model_visible_path}` is not a file"
+        if compacted_image.is_some()
+            && compacted_image_is_already_loaded(session.as_ref(), &path).await
+        {
+            return Ok(boxed_tool_output(FunctionToolOutput::from_text(
+                format!(
+                    "Compacted image `{path}` is already loaded and remains available in the current model context."
+                ),
+                Some(true),
             )));
         }
-        let file_bytes = fs
-            .read_file(&path_uri, ReadFileOptions::default(), Some(&sandbox))
-            .await
-            .map_err(|error| {
+        let compacted_image_reference = compacted_image.as_ref().map(|_| path.clone());
+        let (path_uri, file_bytes) = if let Some(compacted_image) = compacted_image {
+            (
+                PathUri::from_abs_path(&compacted_image.path),
+                compacted_image.bytes,
+            )
+        } else {
+            let Some(turn_environment) =
+                resolve_tool_environment(&step_context.environments, environment_id.as_deref())?
+            else {
+                return Err(FunctionCallError::RespondToModel(
+                    "view_image is unavailable in this session".to_string(),
+                ));
+            };
+            let path_uri = turn_environment.cwd().join(&path).map_err(|err| {
                 FunctionCallError::RespondToModel(format!(
-                    "unable to read image at `{model_visible_path}`: {error}"
+                    "unable to resolve image path `{path}` against environment cwd `{}`: {err}",
+                    turn_environment.cwd(),
                 ))
             })?;
+            let model_visible_path = path_uri.inferred_native_path_string();
+            let sandbox = turn_environment.sandbox_context(/*additional_permissions*/ None);
+            let fs = turn_environment.environment.get_filesystem();
+
+            let metadata = fs
+                .get_metadata(&path_uri, GetMetadataOptions::default(), Some(&sandbox))
+                .await
+                .map_err(|error| {
+                    FunctionCallError::RespondToModel(format!(
+                        "unable to locate image at `{model_visible_path}`: {error}"
+                    ))
+                })?;
+
+            if !metadata.is_file {
+                return Err(FunctionCallError::RespondToModel(format!(
+                    "image path `{model_visible_path}` is not a file"
+                )));
+            }
+            let file_bytes = fs
+                .read_file(&path_uri, ReadFileOptions::default(), Some(&sandbox))
+                .await
+                .map_err(|error| {
+                    FunctionCallError::RespondToModel(format!(
+                        "unable to read image at `{model_visible_path}`: {error}"
+                    ))
+                })?;
+            (path_uri, file_bytes)
+        };
         // Reject non-images before their bytes can reach code mode without changing
         // valid image bytes, metadata, or centralized image preparation.
         image::load_from_memory(&file_bytes).map_err(|_| {
@@ -207,6 +240,7 @@ impl ViewImageHandler {
         Ok(boxed_tool_output(ViewImageOutput {
             image_url,
             image_detail,
+            compacted_image_reference,
             unified_image_budget: self.options.unified_image_budget,
         }))
     }
@@ -221,6 +255,7 @@ impl CoreToolRuntime for ViewImageHandler {
 pub struct ViewImageOutput {
     image_url: String,
     image_detail: ImageDetail,
+    compacted_image_reference: Option<String>,
     unified_image_budget: bool,
 }
 
@@ -234,11 +269,18 @@ impl ToolOutput for ViewImageOutput {
     }
 
     fn to_response_item(&self, call_id: &str, _payload: &ToolPayload) -> ResponseInputItem {
-        let body =
-            FunctionCallOutputBody::ContentItems(vec![FunctionCallOutputContentItem::InputImage {
-                image_url: self.image_url.clone(),
-                detail: Some(self.image_detail),
-            }]);
+        let mut content =
+            Vec::with_capacity(1 + usize::from(self.compacted_image_reference.is_some()));
+        if let Some(reference) = &self.compacted_image_reference {
+            content.push(FunctionCallOutputContentItem::InputText {
+                text: compacted_image_loaded_marker(reference),
+            });
+        }
+        content.push(FunctionCallOutputContentItem::InputImage {
+            image_url: self.image_url.clone(),
+            detail: Some(self.image_detail),
+        });
+        let body = FunctionCallOutputBody::ContentItems(content);
         let output = FunctionCallOutputPayload {
             body,
             success: Some(true),
@@ -262,9 +304,46 @@ impl ToolOutput for ViewImageOutput {
     }
 }
 
+fn compacted_image_loaded_marker(reference: &str) -> String {
+    format!(
+        "{COMPACTED_IMAGE_LOADED_MARKER_PREFIX}{reference}. The image that follows remains available in the current model context.]"
+    )
+}
+
+async fn compacted_image_is_already_loaded(session: &Session, reference: &str) -> bool {
+    session
+        .clone_history()
+        .await
+        .raw_items()
+        .any(|item| response_item_contains_loaded_compacted_image(item, reference))
+}
+
+fn response_item_contains_loaded_compacted_image(item: &ResponseItem, reference: &str) -> bool {
+    let output = match item {
+        ResponseItem::FunctionCallOutput { output, .. }
+        | ResponseItem::CustomToolCallOutput { output, .. } => output,
+        _ => return false,
+    };
+    let FunctionCallOutputBody::ContentItems(content) = &output.body else {
+        return false;
+    };
+    let expected_marker = compacted_image_loaded_marker(reference);
+    let has_marker = content.iter().any(|item| {
+        matches!(
+            item,
+            FunctionCallOutputContentItem::InputText { text } if text == &expected_marker
+        )
+    });
+    has_marker
+        && content
+            .iter()
+            .any(|item| matches!(item, FunctionCallOutputContentItem::InputImage { .. }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compacted_image_store::store_inline_image;
     use crate::config::PermissionProfileSnapshot;
     use crate::environment_selection::TurnEnvironmentState;
     use crate::session::step_context::StepContext;
@@ -323,6 +402,7 @@ mod tests {
         let output = ViewImageOutput {
             image_url: "data:image/png;base64,AAA".to_string(),
             image_detail: DEFAULT_IMAGE_DETAIL,
+            compacted_image_reference: None,
             unified_image_budget: false,
         };
 
@@ -334,6 +414,7 @@ mod tests {
         let output = ViewImageOutput {
             image_url: "data:image/png;base64,AAA".to_string(),
             image_detail: DEFAULT_IMAGE_DETAIL,
+            compacted_image_reference: None,
             unified_image_budget: false,
         };
 
@@ -424,6 +505,141 @@ mod tests {
             message,
             "view_image.detail only supports `high` or `original`; omit `detail` for default high resized behavior, got `low`"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn handle_loads_compacted_image_references_once_per_active_context() {
+        let (session, turn) = make_session_and_context().await;
+        let codex_home = session.get_config().await.codex_home.clone();
+        let image_data_url = data_url_from_bytes("image/png", &tiny_png());
+        let image_reference = store_inline_image(
+            &codex_home,
+            &session.thread_id().to_string(),
+            &image_data_url,
+        )
+        .await
+        .expect("store compacted image")
+        .expect("compacted image reference");
+        let image_reference = image_reference.reference;
+        let session = Arc::new(session);
+        let turn = Arc::new(turn);
+
+        let output = ViewImageHandler::default()
+            .handle(ToolInvocation {
+                session: Arc::clone(&session),
+                step_context: StepContext::for_test(Arc::clone(&turn)),
+                turn: Arc::clone(&turn),
+                cancellation_token: tokio_util::sync::CancellationToken::new(),
+                tracker: Arc::new(Mutex::new(TurnDiffTracker::new())),
+                call_id: "call-view-compacted-image".to_string(),
+                tool_name: codex_tools::ToolName::plain("view_image"),
+                source: ToolCallSource::Direct,
+                payload: ToolPayload::Function {
+                    arguments: json!({ "path": image_reference }).to_string(),
+                },
+            })
+            .await
+            .expect("compacted image reference should load");
+
+        let response = output.to_response_item(
+            "call-view-compacted-image",
+            &ToolPayload::Function {
+                arguments: "{}".to_string(),
+            },
+        );
+        let ResponseInputItem::FunctionCallOutput { output, .. } = &response else {
+            panic!("expected function call output");
+        };
+        let FunctionCallOutputBody::ContentItems(items) = &output.body else {
+            panic!("expected image content output");
+        };
+        let [
+            FunctionCallOutputContentItem::InputText { text },
+            FunctionCallOutputContentItem::InputImage { image_url, .. },
+        ] = items.as_slice()
+        else {
+            panic!("expected reference marker and one image output");
+        };
+        assert_eq!(text, &compacted_image_loaded_marker(&image_reference));
+        assert!(image_url.starts_with("data:application/octet-stream;base64,"));
+
+        let response_item: ResponseItem = response.into();
+        session
+            .record_conversation_items(turn.as_ref(), std::slice::from_ref(&response_item))
+            .await;
+
+        let duplicate = ViewImageHandler::default()
+            .handle(ToolInvocation {
+                session,
+                step_context: StepContext::for_test(Arc::clone(&turn)),
+                turn,
+                cancellation_token: tokio_util::sync::CancellationToken::new(),
+                tracker: Arc::new(Mutex::new(TurnDiffTracker::new())),
+                call_id: "call-view-compacted-image-again".to_string(),
+                tool_name: codex_tools::ToolName::plain("view_image"),
+                source: ToolCallSource::Direct,
+                payload: ToolPayload::Function {
+                    arguments: json!({ "path": image_reference }).to_string(),
+                },
+            })
+            .await
+            .expect("duplicate compacted image reference should be recognized");
+        let duplicate_response = duplicate.to_response_item(
+            "call-view-compacted-image-again",
+            &ToolPayload::Function {
+                arguments: "{}".to_string(),
+            },
+        );
+        let ResponseInputItem::FunctionCallOutput { output, .. } = duplicate_response else {
+            panic!("expected duplicate function call output");
+        };
+        let FunctionCallOutputBody::Text(text) = output.body else {
+            panic!("expected text-only duplicate output");
+        };
+        assert!(text.contains("already loaded"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn handle_reports_missing_compacted_image_references_to_the_model() {
+        let (session, turn) = make_session_and_context().await;
+        let codex_home = session.get_config().await.codex_home.clone();
+        let image_data_url = data_url_from_bytes("image/png", &tiny_png());
+        let stored = store_inline_image(
+            &codex_home,
+            &session.thread_id().to_string(),
+            &image_data_url,
+        )
+        .await
+        .expect("store compacted image")
+        .expect("compacted image reference");
+        let loaded = load_compacted_image(&codex_home, &stored.reference)
+            .await
+            .expect("load compacted image")
+            .expect("stored compacted image");
+        std::fs::remove_file(loaded.path.as_path()).expect("remove compacted image");
+        let session = Arc::new(session);
+        let turn = Arc::new(turn);
+
+        let result = ViewImageHandler::default()
+            .handle(ToolInvocation {
+                session,
+                step_context: StepContext::for_test(Arc::clone(&turn)),
+                turn,
+                cancellation_token: tokio_util::sync::CancellationToken::new(),
+                tracker: Arc::new(Mutex::new(TurnDiffTracker::new())),
+                call_id: "call-view-missing-compacted-image".to_string(),
+                tool_name: codex_tools::ToolName::plain("view_image"),
+                source: ToolCallSource::Direct,
+                payload: ToolPayload::Function {
+                    arguments: json!({ "path": stored.reference }).to_string(),
+                },
+            })
+            .await;
+
+        let Err(FunctionCallError::RespondToModel(message)) = result else {
+            panic!("expected missing compacted image error");
+        };
+        assert!(message.contains("unable to load compacted image"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

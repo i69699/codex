@@ -27,6 +27,8 @@ use std::path::PathBuf;
 use test_case::test_case;
 use uuid::Uuid;
 
+const TEST_PNG_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNgYAAAAAMAASsJTYQAAAAASUVORK5CYII=";
+
 macro_rules! object {
     ($value:tt) => {
         serde_json::from_value(json!($value)).unwrap()
@@ -179,6 +181,70 @@ async fn record_initial_history_ignores_security_risk_scores() {
             &session.state.lock().await.clone_history()
         )),
         vec![user_item]
+    );
+}
+
+#[tokio::test]
+async fn record_initial_history_externalizes_images_without_rewriting_source_rollout() {
+    let (session, _turn_context) = make_session_and_context().await;
+    let replacement_history = annotated(vec![ResponseItem::Message {
+        id: None,
+        role: "user".to_string(),
+        content: vec![ContentItem::InputImage {
+            image_url: TEST_PNG_DATA_URL.to_string(),
+            detail: None,
+        }],
+        phase: None,
+        internal_chat_message_metadata_passthrough: None,
+    }]);
+    let rollout_items = Arc::new(vec![RolloutItem::Compacted(CompactedItem {
+        message: String::new(),
+        replacement_history: Some(replacement_history),
+        mcp_resource_origins: None,
+        window_number: None,
+        first_window_id: None,
+        previous_window_id: None,
+        window_id: None,
+    })]);
+    let source_rollout = Arc::clone(&rollout_items);
+
+    session
+        .record_initial_history(InitialHistory::Resumed(ResumedHistory {
+            conversation_id: ThreadId::default(),
+            history: rollout_items,
+            rollout_path: Some(PathBuf::from("/tmp/resume.jsonl")),
+        }))
+        .await;
+
+    let source_json = serde_json::to_string(source_rollout.as_ref())
+        .expect("source rollout should remain serializable");
+    assert!(source_json.contains(TEST_PNG_DATA_URL));
+
+    let reconstructed = raw_history_items(&session.state.lock().await.clone_history());
+    let reconstructed_json =
+        serde_json::to_string(&reconstructed).expect("reconstructed history should serialize");
+    assert!(!reconstructed_json.contains("data:image"));
+    assert!(reconstructed_json.contains("codex-image://"));
+
+    let ResponseItem::Message { content, .. } = &reconstructed[0] else {
+        panic!("expected reconstructed user message");
+    };
+    let [ContentItem::InputText { text }] = content.as_slice() else {
+        panic!("expected compacted image reference placeholder");
+    };
+    let reference = text
+        .split_once("ref=")
+        .and_then(|(_, suffix)| suffix.split_once(". Use"))
+        .map(|(reference, _)| reference)
+        .expect("placeholder should contain a compacted image reference");
+    assert!(
+        crate::compacted_image_store::load_compacted_image(
+            &session.get_config().await.codex_home,
+            reference,
+        )
+        .await
+        .expect("load compacted image")
+        .is_some()
     );
 }
 
